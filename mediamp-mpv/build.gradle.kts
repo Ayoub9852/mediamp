@@ -200,7 +200,7 @@ tasks.withType(KotlinJvmCompile::class) {
 }
 
 
-val supportedOsTriples = listOf("macos-aarch64", "macos-x64", "windows-x64")
+val supportedOsTriples = listOf("macos-aarch64", "macos-x64", "windows-x64", "linux-x64")
 
 val nativeJarForCurrentPlatform = tasks.register("nativeJarForCurrentPlatform", Jar::class.java) {
     dependsOn(buildCMakeDesktop)
@@ -253,8 +253,19 @@ tasks.named("assemble") {
     dependsOn(copyNativeJarForCurrentPlatform)
 }
 
+val isDesktopOnlyBuild =
+    providers.gradleProperty("nuvio.desktopOnly")
+        .map { it.toBoolean() }
+        .orElse(false)
+
 mavenPublishing {
-    configure(KotlinMultiplatform(JavadocJar.Empty(), true, androidVariantsToPublish = listOf("release", "debug")))
+    configure(
+        KotlinMultiplatform(
+            JavadocJar.Empty(),
+            true,
+            androidVariantsToPublish = if (isDesktopOnlyBuild.get()) emptyList() else listOf("release", "debug")
+        )
+    )
     publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL)
     signAllPublicationsIfEnabled(project)
     configurePom(project)

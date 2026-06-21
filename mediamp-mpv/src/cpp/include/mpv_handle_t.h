@@ -13,12 +13,15 @@
 
 #include <iostream>
 #include <jni.h>
+#include <memory>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <gl/GL.h>
+#elif defined(__linux__) && !defined(__ANDROID__)
+#include <cstdint>
 #endif
 #include "compatible_thread.h"
 #include "global_lock.h"
@@ -53,6 +56,7 @@ bool attach_window_surface(int64_t wid);
 bool detach_window_surface();
 #endif
 
+#ifdef _WIN32
 // Render API (Windows x64 only)
 bool create_render_context(HDC device, HGLRC context);
 bool destroy_render_context();
@@ -63,10 +67,23 @@ bool release_texture();
 bool render_frame();
 bool debug_render_solid(float red, float green, float blue, float alpha);
 std::string read_texture_stats();
+#elif defined(__linux__) && !defined(__ANDROID__)
+// Render API (Linux desktop OpenGL)
+bool create_render_context(uintptr_t device, uintptr_t context);
+bool destroy_render_context();
+
+unsigned int create_texture(int width, int height);
+bool release_texture();
+
+bool render_frame();
+bool debug_render_solid(float red, float green, float blue, float alpha);
+std::string read_texture_stats();
+#endif
 
 private:
-JavaVM *jvm_;
-mpv_handle *handle_;
+JavaVM *jvm_ = nullptr;
+mpv_handle *handle_ = nullptr;
+bool destroyed_ = false;
 
 jobject *event_listener_ = nullptr;
 
@@ -75,12 +92,22 @@ bool surface_attached_ = false;
 jobject surface_;
 #endif
 
-#ifdef WIN32
-mpv_render_context *render_context_ = nullptr;
-HGLRC context_ = nullptr;
-HDC device_ = nullptr;
+	#ifdef _WIN32
+	mpv_render_context *render_context_ = nullptr;
+	bool render_closing_ = false;
+	HGLRC context_ = nullptr;
+	HDC device_ = nullptr;
 
 GLuint fbo_ = 0, texture_ = 0;
+int width_ = 0, height_ = 0;
+CREATE_LOCK(texture_lock);
+	#elif defined(__linux__) && !defined(__ANDROID__)
+	mpv_render_context *render_context_ = nullptr;
+	bool render_closing_ = false;
+	uintptr_t context_ = 0;
+	uintptr_t device_ = 0;
+
+unsigned int fbo_ = 0, texture_ = 0;
 int width_ = 0, height_ = 0;
 CREATE_LOCK(texture_lock);
 #endif

@@ -7,6 +7,10 @@
 #include <iostream>
 #include <jni.h>
 #include <cstdio>
+#include <cstdint>
+#include <sstream>
+#include <string>
+#include <vector>
 #include "mpv_handle_t.h"
 
 #define FN(name) Java_org_openani_mediamp_mpv_MPVHandleKt_##name
@@ -46,7 +50,7 @@ JNIEXPORT jboolean JNICALL FN(nUnobserveProperty)(JNIEnv *env, jclass clazz, jlo
 JNIEXPORT jboolean JNICALL FN_ANDROID(nAttachAndroidSurface)(JNIEnv *env, jclass clazz, jlong ptr, jobject surface);
 JNIEXPORT jboolean JNICALL FN_ANDROID(nDetachAndroidSurface)(JNIEnv *env, jclass clazz, jlong ptr);
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
 JNIEXPORT jboolean JNICALL FN_DESKTOP(nCreateRenderContext)(JNIEnv *env, jclass clazz, jlong ptr, jlong device_ptr, jlong context_ptr);
 JNIEXPORT jboolean JNICALL FN_DESKTOP(nDestroyRenderContext)(JNIEnv *env, jclass clazz, jlong ptr);
 JNIEXPORT jint JNICALL FN_DESKTOP(nCreateTexture)(JNIEnv *env, jclass clazz, jlong ptr, jint width, jint height);
@@ -90,8 +94,13 @@ return instance->set_event_listener(env, listener);
 
 JNIEXPORT jboolean JNICALL FN(nCommand)(JNIEnv *env, jclass clazz, jlong ptr, jobjectArray args) {
 auto* instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_t>(ptr));
+if (!instance || !args) {
+LOG("MPV_JNI command rejected: null instance or args\n");
+return false;
+}
 
 const char *arguments[128] = { 0 };
+jstring argument_strings[128] = { 0 };
 jsize len = env->GetArrayLength(args);
 
 if (len >= sizeof(arguments) / sizeof(arguments[0])) {
@@ -99,13 +108,29 @@ LOG("arguments are too long (>128)");
 return false;
 }
 
-for (int i = 0; i < len; ++i)
-arguments[i] = env->GetStringUTFChars((jstring)env->GetObjectArrayElement(args, i), nullptr);
+std::ostringstream command_log;
+for (int i = 0; i < len; ++i) {
+argument_strings[i] = (jstring) env->GetObjectArrayElement(args, i);
+if (!argument_strings[i]) {
+LOG("MPV_JNI command rejected: null arg at %d\n", i);
+for (int j = 0; j < i; ++j) {
+env->ReleaseStringUTFChars(argument_strings[j], arguments[j]);
+env->DeleteLocalRef(argument_strings[j]);
+}
+return false;
+}
+arguments[i] = env->GetStringUTFChars(argument_strings[i], nullptr);
+if (i > 0) command_log << ' ';
+command_log << arguments[i];
+}
+LOG("MPV_JNI command args=%s\n", command_log.str().c_str());
 
 bool result = instance->command(arguments);
 
-for (int i = 0; i < len; ++i)
-env->ReleaseStringUTFChars((jstring)env->GetObjectArrayElement(args, i), arguments[i]);
+for (int i = 0; i < len; ++i) {
+env->ReleaseStringUTFChars(argument_strings[i], arguments[i]);
+env->DeleteLocalRef(argument_strings[i]);
+}
 
 return result;
 }
@@ -181,11 +206,18 @@ return jresult;
 
 JNIEXPORT jboolean JNICALL FN(nSetPropertyString)(JNIEnv *env, jclass clazz, jlong ptr, jstring key, jstring value) {
 auto* instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_t>(ptr));
+if (!instance || !key || !value) {
+LOG("MPV_JNI set-property-string rejected: null instance/key/value\n");
+return false;
+}
 
 const char *key_char = env->GetStringUTFChars(key, nullptr);
 const char *value_char = env->GetStringUTFChars(value, nullptr);
+std::string key_copy = key_char ? key_char : "";
+std::string value_copy = value_char ? value_char : "";
 
-bool result = instance->set_property(key_char, MPV_FORMAT_STRING, &value_char);
+LOG("MPV_JNI set-property-string key=%s value=%s\n", key_copy.c_str(), value_copy.c_str());
+bool result = instance->set_property(key_copy.c_str(), MPV_FORMAT_STRING, const_cast<char *>(value_copy.c_str()));
 
 env->ReleaseStringUTFChars(key, key_char);
 env->ReleaseStringUTFChars(value, value_char);
@@ -198,7 +230,9 @@ auto* instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_
 
 const char *key_char = env->GetStringUTFChars(key, nullptr);
 
-bool result = instance->set_property(key_char, MPV_FORMAT_INT64, &value);
+int64_t int64_value = static_cast<int64_t>(value);
+LOG("MPV_JNI set-property-int key=%s value=%lld\n", key_char, static_cast<long long>(int64_value));
+bool result = instance->set_property(key_char, MPV_FORMAT_INT64, &int64_value);
 env->ReleaseStringUTFChars(key, key_char);
 
 return result;
@@ -209,6 +243,7 @@ auto* instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_
 
 const char *key_char = env->GetStringUTFChars(key, nullptr);
 
+LOG("MPV_JNI set-property-double key=%s value=%f\n", key_char, value);
 bool result = instance->set_property(key_char, MPV_FORMAT_DOUBLE, &value);
 env->ReleaseStringUTFChars(key, key_char);
 
@@ -220,7 +255,9 @@ auto* instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_
 
 const char *key_char = env->GetStringUTFChars(key, nullptr);
 
-bool result = instance->set_property(key_char, MPV_FORMAT_FLAG, &value);
+int flag_value = value == JNI_TRUE ? 1 : 0;
+LOG("MPV_JNI set-property-boolean key=%s value=%d\n", key_char, flag_value);
+bool result = instance->set_property(key_char, MPV_FORMAT_FLAG, &flag_value);
 env->ReleaseStringUTFChars(key, key_char);
 
 return result;
@@ -252,13 +289,19 @@ auto* instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_
 return instance->detach_android_surface(env);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
 
 JNIEXPORT jboolean JNICALL FN_DESKTOP(nCreateRenderContext)(JNIEnv * env, jclass clazz, jlong ptr, jlong device_ptr, jlong context_ptr) {
 auto *instance = reinterpret_cast<mediampv::mpv_handle_t *>(static_cast<uintptr_t>(ptr));
+#ifdef _WIN32
 auto device = reinterpret_cast<HDC>(static_cast<uintptr_t>(device_ptr));
 auto context = reinterpret_cast<HGLRC>(static_cast<uintptr_t>(context_ptr));
 return instance->create_render_context(device, context);
+#else
+auto device = static_cast<uintptr_t>(device_ptr);
+auto context = static_cast<uintptr_t>(context_ptr);
+return instance->create_render_context(device, context);
+#endif
 }
 
 JNIEXPORT jboolean JNICALL FN_DESKTOP(nDestroyRenderContext)(JNIEnv * env, jclass clazz, jlong ptr) {

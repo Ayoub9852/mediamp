@@ -10,6 +10,14 @@
 namespace mediampv {
 
 static void emit_property_change(JNIEnv *env, mpv_event_property *prop, jobject *event_listener) {
+if (!event_listener || !*event_listener) {
+LOG("[event_loop] property change skipped: listener missing property=%s\n", prop && prop->name ? prop->name : "");
+return;
+}
+if (!prop || !prop->name) {
+LOG("[event_loop] property change skipped: invalid property event\n");
+return;
+}
 jstring prop_name = env->NewStringUTF(prop->name);
 jstring value = nullptr;
 
@@ -56,6 +64,11 @@ break;
 
 if (prop_name) env->DeleteLocalRef(prop_name);
 if (value) env->DeleteLocalRef(value);
+if (env->ExceptionCheck()) {
+LOG("[event_loop] Java exception while dispatching property=%s\n", prop->name);
+env->ExceptionDescribe();
+env->ExceptionClear();
+}
 }
 
 void *(mpv_handle_t::event_loop)(void *arg) {
@@ -99,7 +112,9 @@ continue;
 switch (event->event_id) {
 case MPV_EVENT_PROPERTY_CHANGE:
 event_property = (mpv_event_property *) event->data;
+if (!event_loop_request_exit) {
 emit_property_change(env, event_property, event_listener_);
+}
 break;
 case MPV_EVENT_LOG_MESSAGE:
 log_message = (mpv_event_log_message *) event->data;

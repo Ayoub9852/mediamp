@@ -39,6 +39,9 @@ actual class MpvMediampPlayer(
 
     internal var backendTexture: BackendTexture? = null
     internal var image: Image? = null
+    @Volatile
+    internal var closingForShutdown: Boolean = false
+        private set
 
     private val eventListener = object : EventListener {
         override fun onPropertyChange(name: String) {
@@ -99,7 +102,15 @@ actual class MpvMediampPlayer(
     }
 
     @InternalMediampApi
+    fun markClosingForShutdown(reason: String = "unspecified") {
+        if (closingForShutdown) return
+        closingForShutdown = true
+        println("MPV_JVM closing flag set reason=$reason player=${System.identityHashCode(this)}")
+    }
+
+    @InternalMediampApi
     fun createRenderContext(devicePtr: Long, contextPtr: Long): Boolean {
+        if (closingForShutdown) return false
         return createRenderContext(handle.ptr, devicePtr, contextPtr)
     }
 
@@ -110,6 +121,7 @@ actual class MpvMediampPlayer(
 
     @InternalMediampApi
     fun createTexture(width: Int, height: Int): Int {
+        if (closingForShutdown) return 0
         return createTexture(handle.ptr, width, height)
     }
 
@@ -120,11 +132,13 @@ actual class MpvMediampPlayer(
 
     @InternalMediampApi
     fun renderFrame(): Boolean {
+        if (closingForShutdown) return false
         return renderFrameToTexture(handle.ptr)
     }
 
     @InternalMediampApi
     fun debugRenderSolid(red: Float, green: Float, blue: Float, alpha: Float): Boolean {
+        if (closingForShutdown) return false
         return debugRenderSolid(handle.ptr, red, green, blue, alpha)
     }
 
@@ -137,6 +151,12 @@ actual class MpvMediampPlayer(
         handle.setEventListener(eventListener)
 
         handle.option("config", "no")
+        System.getProperty("nuvio.mpv.log.file")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { logFile ->
+                val result = handle.option("log-file", logFile)
+                println("MPV_JVM option log-file=$logFile result=$result")
+            }
         // handle.option("config-dir", File(filesDir, "mpv_config").absolutePath)
         // handle.option("gpu-shader-cache-dir", File(cacheDir, "mpv_gpu_cache").absolutePath)
         // handle.option("icc-cache-dir", File(cacheDir, "mpv_icc_cache").absolutePath)
@@ -174,6 +194,15 @@ actual class MpvMediampPlayer(
                 handle.option("vo", "libmpv")
             }
 
+            is Platform.Linux -> {
+                // Linux desktop must render through the libmpv render API into
+                // the Compose surface. If mpv chooses its default VO it creates
+                // a separate top-level video window.
+                handle.option("vo", "libmpv")
+                handle.option("force-window", "no")
+                println("MPV_JVM embedded-mode platform=Linux vo=libmpv externalProcess=false")
+            }
+
             else -> {}
         }
 
@@ -196,7 +225,6 @@ actual class MpvMediampPlayer(
         handle.initialize()
 
         handle.option("save-position-on-quit", "no")
-        handle.option("force-window", "no")
         handle.option("idle", "yes")
         handle.option("keep-open", "always")
 
@@ -251,10 +279,12 @@ actual class MpvMediampPlayer(
         when (playbackState.value) {
             PlaybackState.READY -> {
                 val media = openResource.value ?: return
-                handle.option("pause", "true")
                 when (val data = media.mediaData) {
                     is UriMediaData -> {
-                        handle.command("loadfile", data.uri)
+                        setPaused(false, "ready-before-load")
+                        val loaded = handle.command("loadfile", data.uri)
+                        println("MPV_JVM command loadfile result=$loaded uri=${data.uri}")
+                        setPaused(false, "ready-after-load")
                         playbackState.value = PlaybackState.PLAYING
                     }
 
@@ -264,7 +294,12 @@ actual class MpvMediampPlayer(
             }
 
             PlaybackState.PLAYING -> {
-                handle.command("cycle", "pause")
+                setPaused(false, "playing-resume")
+            }
+
+            PlaybackState.PAUSED -> {
+                setPaused(false, "paused-resume")
+                playbackState.value = PlaybackState.PLAYING
             }
 
             else -> {} // TODO: unreachable
@@ -273,7 +308,15 @@ actual class MpvMediampPlayer(
 
     override fun pauseImpl() {
         if (playbackState.value == PlaybackState.PAUSED) return
-        handle.command("cycle", "pause")
+        if (setPaused(true, "pause")) {
+            playbackState.value = PlaybackState.PAUSED
+        }
+    }
+
+    private fun setPaused(paused: Boolean, reason: String): Boolean {
+        val result = handle.setPropertyBoolean("pause", paused)
+        println("MPV_JVM set-property pause=$paused reason=$reason result=$result")
+        return result
     }
 
     override fun seekTo(positionMillis: Long) {
@@ -294,9 +337,20 @@ actual class MpvMediampPlayer(
 
 
     override fun closeImpl() {
-        handle.command("stop")
-        handle.destroy()
+        val startMs = System.currentTimeMillis()
+        markClosingForShutdown("closeImpl")
+        println("MPV_JVM close requested player=${System.identityHashCode(this)}")
+        val renderReleased = runCatching { releaseRenderContext() }
+            .onFailure { println("MPV_JVM close render context release failed error=${it::class.simpleName}:${it.message}") }
+            .getOrDefault(false)
+        println("MPV_JVM close render context release result=$renderReleased elapsedMs=${System.currentTimeMillis() - startMs}")
+        println("MPV_JVM close stop command start")
+        val stopResult = handle.command("stop")
+        println("MPV_JVM close stop command end result=$stopResult elapsedMs=${System.currentTimeMillis() - startMs}")
+        val destroyResult = handle.destroy()
+        println("MPV_JVM close destroy end result=$destroyResult elapsedMs=${System.currentTimeMillis() - startMs}")
         handle.close()
+        println("MPV_JVM close complete elapsedMs=${System.currentTimeMillis() - startMs}")
 
     }
 

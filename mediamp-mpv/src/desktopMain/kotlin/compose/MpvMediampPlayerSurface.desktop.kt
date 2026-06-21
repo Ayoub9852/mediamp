@@ -25,9 +25,12 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.window.LocalWindow
 import org.jetbrains.skia.BackendTexture
 import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.Font
 import org.jetbrains.skia.Image
+import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SurfaceOrigin
+import org.jetbrains.skia.Typeface
 import org.openani.mediamp.InternalMediampApi
 import org.openani.mediamp.mpv.MpvMediampPlayer
 import org.openani.mediamp.mpv.utils.OpenGLComponentProvider
@@ -53,6 +56,8 @@ actual fun MpvMediampPlayerSurface(
     var lastLoggedRenderFailure by remember(player) { mutableStateOf<String?>(null) }
     var lastLoggedReadPixels by remember(player) { mutableStateOf<String?>(null) }
     var lastLoggedMpvProps by remember(player) { mutableStateOf<String?>(null) }
+    var renderContextFailure by remember(player) { mutableStateOf<String?>(null) }
+    var renderContextFailureSignature by remember(player) { mutableStateOf<String?>(null) }
     val interpolator = remember(player) { FrameInterpolator() }
     val renderDebugMode = remember {
         System.getProperty("nuvio.mpv.render.debug")
@@ -86,6 +91,38 @@ actual fun MpvMediampPlayerSurface(
         player.currentSize = null
     }
 
+    fun releaseRenderContextResources(reason: String) {
+        val startMs = System.currentTimeMillis()
+        logSurface(
+            "renderContextRelease start reason=$reason initialized=$renderContextInitialized " +
+                "texture=$textureId player=${System.identityHashCode(player)}",
+        )
+        releaseTextureResources()
+        val released = runCatching { player.releaseRenderContext() }
+            .onFailure {
+                logSurface(
+                    "renderContextRelease failed reason=$reason error=${it::class.simpleName}:${it.message} " +
+                        "elapsedMs=${System.currentTimeMillis() - startMs} player=${System.identityHashCode(player)}",
+                )
+            }
+            .getOrDefault(false)
+        renderContextInitialized = false
+        lastContextSignature = null
+        textureId = 0
+        logSurface(
+            "renderContextRelease end reason=$reason result=$released " +
+                "elapsedMs=${System.currentTimeMillis() - startMs} player=${System.identityHashCode(player)}",
+        )
+    }
+
+    fun markRenderContextFailure(components: OpenGLComponentProvider, phase: String) {
+        val message = "MPV render context creation failed phase=$phase ${components.environmentDiagnostics} " +
+            "player=${System.identityHashCode(player)}"
+        renderContextFailure = message
+        renderContextFailureSignature = components.contextSignature
+        logSurface(message)
+    }
+
     fun createRenderContextIfNeeded(components: OpenGLComponentProvider): Boolean {
         if (renderContextInitialized && lastContextSignature == components.contextSignature) return true
         runCatching { components.directContext.resetGLAll() }
@@ -96,8 +133,14 @@ actual fun MpvMediampPlayerSurface(
         lastContextSignature = if (contextCreated) components.contextSignature else null
         logSurface(
             "renderContextCreate result=$contextCreated signature=${components.contextSignature} " +
-                "player=${System.identityHashCode(player)}",
+                "${components.environmentDiagnostics} player=${System.identityHashCode(player)}",
         )
+        if (contextCreated) {
+            renderContextFailure = null
+            renderContextFailureSignature = null
+        } else {
+            markRenderContextFailure(components, phase = "create")
+        }
         return contextCreated
     }
 
@@ -106,16 +149,7 @@ actual fun MpvMediampPlayerSurface(
             "renderContextFullReset reason=$reason size=$surfaceSizeKey oldSignature=$lastContextSignature " +
                 "newSignature=${components.contextSignature} texture=$textureId player=${System.identityHashCode(player)}",
         )
-        releaseTextureResources()
-        runCatching { player.releaseRenderContext() }
-            .onFailure {
-                logSurface(
-                    "renderContextReleaseFailed reason=$reason size=$surfaceSizeKey " +
-                        "error=${it::class.simpleName}:${it.message}",
-                )
-            }
-        renderContextInitialized = false
-        lastContextSignature = null
+        releaseRenderContextResources("recreate:$reason")
         runCatching { components.directContext.resetGLAll() }
 
         val contextCreated = runCatching {
@@ -125,8 +159,15 @@ actual fun MpvMediampPlayerSurface(
         lastContextSignature = if (contextCreated) components.contextSignature else null
         logSurface(
             "renderContextRecreate result=$contextCreated reason=$reason size=$surfaceSizeKey " +
-                "signature=${components.contextSignature} player=${System.identityHashCode(player)}",
+                "signature=${components.contextSignature} ${components.environmentDiagnostics} " +
+                "player=${System.identityHashCode(player)}",
         )
+        if (contextCreated) {
+            renderContextFailure = null
+            renderContextFailureSignature = null
+        } else {
+            markRenderContextFailure(components, phase = "recreate:$reason")
+        }
         return contextCreated
     }
 
@@ -140,22 +181,21 @@ actual fun MpvMediampPlayerSurface(
     DisposableEffect(components, player) {
         if (components == null) return@DisposableEffect onDispose { }
 
-        // Try early, but do not make this one-shot. During Windows window
-        // creation/resizes Skiko's GL handles can be temporarily unusable; the
-        // Canvas path below retries instead of leaving a permanent black layer.
-        createRenderContextIfNeeded(components)
+        // Windows WGL can create the mpv render context outside the Canvas pass.
+        // Linux GLX/EGL needs Skiko's GL context to be current on the render
+        // thread, so Linux creation is deferred to the Canvas block below.
+        if (!components.renderingPathName.startsWith("linux")) {
+            createRenderContextIfNeeded(components)
+        }
 
         onDispose {
-            releaseTextureResources()
-            player.releaseRenderContext()
+            player.markClosingForShutdown("surfaceDispose")
+            releaseRenderContextResources("surfaceDispose")
             // Tell Skia to forget any GL state it captured while this player
             // owned the render context. The next player on the same window
             // will start from a clean cache instead of inheriting stale FBO /
             // texture bindings from this disposed player.
             runCatching { components.directContext.resetGLAll() }
-            renderContextInitialized = false
-            lastContextSignature = null
-            textureId = 0
         }
     }
 
@@ -167,6 +207,13 @@ actual fun MpvMediampPlayerSurface(
         interpolator.updateSubscription
 
         if (components == null) return@Canvas
+        if (player.closingForShutdown) {
+            if (lastLoggedRenderFailure != "closing") {
+                logSurface("render skipped reason=closing player=${System.identityHashCode(player)}")
+                lastLoggedRenderFailure = "closing"
+            }
+            return@Canvas
+        }
         val skiaCanvas = drawContext.canvas.nativeCanvas
         val currentContextSignature = components.contextSignature
         val contentScale = components.contentScale.takeIf { it.isFinite() && it > 0f } ?: 1f
@@ -177,8 +224,37 @@ actual fun MpvMediampPlayerSurface(
         val physicalSize = Size(targetWidth.toFloat(), targetHeight.toFloat())
         val surfaceSizeKey = "${logicalWidth.roundToInt()}x${logicalHeight.roundToInt()}@${contentScale}=${targetWidth}x$targetHeight"
 
+        fun drawRenderContextFailure(message: String) {
+            val paint = Paint().apply { color = 0xFFFF4D4D.toInt() }
+            val font = Font(Typeface.makeEmpty(), 18f * contentScale.coerceAtLeast(1f))
+            val lines = listOf(
+                "MPV render context creation failed",
+                "See runtime log for native mpv_render_context_create diagnostics.",
+                "Path=${components.renderingPathName} Redrawer=${components.actualRedrawerClassName.substringAfterLast('.')}",
+            )
+            lines.forEachIndexed { index, line ->
+                skiaCanvas.drawString(line, 18f, 36f + index * 24f, font, paint)
+            }
+            if (lastLoggedRenderFailure != message) {
+                logSurface("renderContextFailureVisible message=$message")
+                lastLoggedRenderFailure = message
+            }
+        }
+
+        val failure = renderContextFailure
+        if (failure != null && renderContextFailureSignature == currentContextSignature) {
+            drawRenderContextFailure(failure)
+            return@Canvas
+        } else if (failure != null) {
+            renderContextFailure = null
+            renderContextFailureSignature = null
+        }
+
         if (!renderContextInitialized) {
-            if (!createRenderContextIfNeeded(components)) return@Canvas
+            if (!createRenderContextIfNeeded(components)) {
+                renderContextFailure?.let(::drawRenderContextFailure)
+                return@Canvas
+            }
         }
 
         if (lastContextSignature != null && lastContextSignature != currentContextSignature) {

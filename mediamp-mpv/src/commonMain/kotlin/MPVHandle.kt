@@ -12,6 +12,8 @@ package org.openani.mediamp.mpv
 class MPVHandle private constructor(internal val ptr: Long) : AutoCloseable {
     // private val cleanable = cleaner.register(this, ReferenceHolder(ptr))
     private var eventListener: EventListener? = null
+    @Volatile private var destroyed: Boolean = false
+    @Volatile private var finalized: Boolean = false
 
     constructor(context: Any) : this(nMake(context)) {
         if (ptr == 0L) throw IllegalStateException("Failed to create native mpv handle")
@@ -22,55 +24,74 @@ class MPVHandle private constructor(internal val ptr: Long) : AutoCloseable {
     }
 
     fun setEventListener(listener: EventListener) {
+        if (destroyed || finalized) return
         eventListener = listener
         nSetEventListener(ptr, listener)
     }
 
     fun command(vararg command: String): Boolean {
+        if (destroyed || finalized) {
+            println("MPV_JVM command ignored destroyed=$destroyed finalized=$finalized args=${command.joinToString(" ")}")
+            return false
+        }
         return nCommand(ptr, command)
     }
 
     fun option(key: String, value: String): Boolean {
+        if (destroyed || finalized) {
+            println("MPV_JVM option ignored destroyed=$destroyed finalized=$finalized key=$key value=$value")
+            return false
+        }
         return nOption(ptr, key, value)
     }
 
     fun getPropertyInt(name: String): Int {
+        if (destroyed || finalized) return 0
         return nGetPropertyInt(ptr, name)
     }
 
     fun getPropertyBoolean(name: String): Boolean {
+        if (destroyed || finalized) return false
         return nGetPropertyBoolean(ptr, name)
     }
 
     fun getPropertyDouble(name: String): Double {
+        if (destroyed || finalized) return 0.0
         return nGetPropertyDouble(ptr, name)
     }
 
     fun getPropertyString(name: String): String {
+        if (destroyed || finalized) return ""
         return nGetPropertyString(ptr, name)
     }
 
     fun setPropertyInt(name: String, value: Int): Boolean {
+        if (destroyed || finalized) return false
         return nSetPropertyInt(ptr, name, value)
     }
 
     fun setPropertyBoolean(name: String, value: Boolean): Boolean {
+        if (destroyed || finalized) return false
         return nSetPropertyBoolean(ptr, name, value)
     }
 
     fun setPropertyDouble(name: String, value: Double): Boolean {
+        if (destroyed || finalized) return false
         return nSetPropertyDouble(ptr, name, value)
     }
 
     fun setPropertyString(name: String, value: String): Boolean {
+        if (destroyed || finalized) return false
         return nSetPropertyString(ptr, name, value)
     }
 
     fun observeProperty(name: String, format: MPVFormat, replyData: Long = 0L): Boolean {
+        if (destroyed || finalized) return false
         return nObserveProperty(ptr, name, format.ordinal, replyData)
     }
 
     fun unobserveProperty(replyData: Long): Boolean {
+        if (destroyed || finalized) return false
         return nUnobserveProperty(ptr, replyData)
     }
 
@@ -80,10 +101,16 @@ class MPVHandle private constructor(internal val ptr: Long) : AutoCloseable {
      * You will not expect to call any method except [close] after calling this function.
      */
     fun destroy(): Boolean {
+        if (destroyed || finalized) return false
+        destroyed = true
+        eventListener = null
         return nDestroy(ptr)
     }
 
     override fun close() {
+        if (finalized) return
+        finalized = true
+        eventListener = null
         nFinalize(ptr)
     }
 

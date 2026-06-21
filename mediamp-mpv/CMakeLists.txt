@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(MPV_LIB_PATH "")
 set(MPV_LIB_NAME "")
+set(MPV_USE_BUNDLED_LIBS TRUE)
 
 if(WIN32)
     add_compile_definitions(_WIN32_WINNT=0x0A00)
@@ -55,18 +56,26 @@ elseif(ANDROID)
         set(MPV_LIB_EXTERNAL_AVCODEC_NAME "libavcodec.so")
         set(MPV_LIB_EXTERNAL_SWSCALE_NAME "libswscale.so")
     endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(MPV_USE_BUNDLED_LIBS FALSE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 else()
     message(FATAL_ERROR "Unknown operating system")
 endif()
 
 # configure project
 
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/libmpv/include")
-link_directories(${MPV_LIB_PATH})
+if(MPV_USE_BUNDLED_LIBS)
+    include_directories("${CMAKE_CURRENT_SOURCE_DIR}/libmpv/include")
+    link_directories(${MPV_LIB_PATH})
+endif()
 
-if (NOT ANDROID) 
-    set(JAVA_AWT_LIBRARY NotNeeded) # todo
-    set(JAVA_JVM_LIBRARY NotNeeded) # todo
+if (NOT ANDROID)
+    if (MPV_USE_BUNDLED_LIBS)
+        set(JAVA_AWT_LIBRARY NotNeeded) # todo
+        set(JAVA_JVM_LIBRARY NotNeeded) # todo
+    endif()
     find_package(JNI REQUIRED)
     include_directories(${JNI_INCLUDE_DIRS})
 endif()
@@ -106,39 +115,47 @@ else()
         endif()
     endforeach()
 
-    target_link_libraries(${PROJECT_NAME} PRIVATE
-            ${FILTERED_JNI_LIBRARIES}
-            "${MPV_LIB_PATH}/${MPV_LIB_EXTERNAL_AVCODEC_NAME}"
-            "${MPV_LIB_PATH}/${MPV_LIB_EXTERNAL_SWSCALE_NAME}"
-            "${MPV_LIB_PATH}/${MPV_LIB_NAME}")
+    if(MPV_USE_BUNDLED_LIBS)
+        target_link_libraries(${PROJECT_NAME} PRIVATE
+                ${FILTERED_JNI_LIBRARIES}
+                "${MPV_LIB_PATH}/${MPV_LIB_EXTERNAL_AVCODEC_NAME}"
+                "${MPV_LIB_PATH}/${MPV_LIB_EXTERNAL_SWSCALE_NAME}"
+                "${MPV_LIB_PATH}/${MPV_LIB_NAME}")
+    else()
+        target_link_libraries(${PROJECT_NAME} PRIVATE
+                ${FILTERED_JNI_LIBRARIES}
+                PkgConfig::MPV)
+    endif()
     if(WIN32)
         target_link_libraries(${PROJECT_NAME} PRIVATE
                 opengl32)
     endif()
 endif()
 
-# 查找所有动态库文件
-file(GLOB MPV_LIBS_DEPS
-    "${MPV_LIB_PATH}/*.dylib"  # macOS 动态库
-    "${MPV_LIB_PATH}/*.so"     # Linux 和 Android 动态库
-    "${MPV_LIB_PATH}/*.dll"    # Windows 动态库
-)
+if(MPV_USE_BUNDLED_LIBS)
+    # 查找所有动态库文件
+    file(GLOB MPV_LIBS_DEPS
+        "${MPV_LIB_PATH}/*.dylib"  # macOS 动态库
+        "${MPV_LIB_PATH}/*.so"     # Android 动态库
+        "${MPV_LIB_PATH}/*.dll"    # Windows 动态库
+    )
 
-set(MPV_OUTPUT_LIBS_DIR "")
-if (WIN32 OR ANDROID)
-    set(MPV_OUTPUT_LIBS_DIR $<TARGET_FILE_DIR:${PROJECT_NAME}>)
-else ()
-    set(MPV_OUTPUT_LIBS_DIR "$<TARGET_FILE_DIR:${PROJECT_NAME}>/deps/")
-endif ()
+    set(MPV_OUTPUT_LIBS_DIR "")
+    if (WIN32 OR ANDROID)
+        set(MPV_OUTPUT_LIBS_DIR $<TARGET_FILE_DIR:${PROJECT_NAME}>)
+    else ()
+        set(MPV_OUTPUT_LIBS_DIR "$<TARGET_FILE_DIR:${PROJECT_NAME}>/deps/")
+    endif ()
 
-# 在构建后复制所有动态库文件到目标目录
-add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E echo "Copying dynamic library files..."
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${MPV_OUTPUT_LIBS_DIR}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${MPV_LIBS_DEPS}
-        ${MPV_OUTPUT_LIBS_DIR}
-)
+    # 在构建后复制所有动态库文件到目标目录
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E echo "Copying dynamic library files..."
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${MPV_OUTPUT_LIBS_DIR}
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${MPV_LIBS_DEPS}
+            ${MPV_OUTPUT_LIBS_DIR}
+    )
+endif()
 
 
 message(STATUS "MPV library path: ${MPV_LIB_PATH}")
